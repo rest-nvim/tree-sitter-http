@@ -1,4 +1,5 @@
 {
+  "$schema": "https://tree-sitter.github.io/tree-sitter/assets/schemas/grammar.schema.json",
   "name": "http",
   "rules": {
     "document": {
@@ -2327,5 +2328,6 @@
     "_target_url_line",
     "__body"
   ],
-  "supertypes": []
+  "supertypes": [],
+  "reserved": {}
 }
