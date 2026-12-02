@@ -13,12 +13,26 @@ const PREC = {
 const WORD_CHAR = /[\p{L}\p{N}]/u;
 const PUNCTUATION = /[^\n\r\p{Z}\p{L}\p{N}]/u;
 const WS = /\p{Zs}+/u;
-const NL = token(choice("\n", "\r", "\r\n", "\0"));
+const NL = token(choice("\n", "\r", "\r\n"));
 const LINE_TAIL = token(seq(/.*/, NL));
 const ESCAPED = token(/\\[^\n\r]/);
 const COMMENT_PREFIX = token(
     prec(PREC.COMMENT_PREFIX, choice(/#\s*/, /\/\/\s*/)),
 );
+
+// A line ends at a line break or at the end of input. This is a function
+// rather than a rule: a rule that can match nothing leaves an empty node at the
+// end of input, which older tree-sitter runtimes abort on when reparsing.
+function eol() {
+    return choice(NL, eof());
+}
+
+// A token that includes its line break cannot match a last line that ends at
+// the end of input, and `eof()` cannot be part of a token. So such a line is
+// its text, followed by `eof()`.
+function lastLine(precedence) {
+    return seq(token(prec(precedence, /.+/)), eof());
+}
 
 module.exports = grammar({
     name: "http",
@@ -50,7 +64,7 @@ module.exports = grammar({
         _plain_comment: (_) =>
             seq(
                 COMMENT_PREFIX,
-                LINE_TAIL,
+                choice(LINE_TAIL, lastLine(0), eof()),
             ),
         _var_comment: ($) =>
             seq(
@@ -64,7 +78,7 @@ module.exports = grammar({
                         field("value", $.value),
                     ),
                 ),
-                NL,
+                eol(),
             ),
 
         request_separator: ($) =>
@@ -72,7 +86,7 @@ module.exports = grammar({
                 token(prec(PREC.REQ_SEPARATOR, /###+\p{Zs}*/)),
                 optional(token(prec(1, WS))),
                 optional(field("value", $.value)),
-                NL,
+                eol(),
             ),
 
         section: ($) =>
@@ -143,7 +157,7 @@ module.exports = grammar({
                     $.status_code,
                     WS,
                     optional($.status_text),
-                    NL,
+                    eol(),
                     repeat(field("header", $.header)),
                     optional($.__body),
                 ),
@@ -155,7 +169,7 @@ module.exports = grammar({
                     optional(seq(field("method", $.method), WS)),
                     field("url", $.target_url),
                     optional(seq(WS, field("version", $.http_version))),
-                    NL,
+                    eol(),
                     repeat(
                         choice(
                             $.comment,
@@ -181,7 +195,7 @@ module.exports = grammar({
                 ":",
                 optional(token(prec(1, WS))),
                 optional(field("value", choice($.value))),
-                NL,
+                eol(),
             ),
 
         // {{foo}} {{$bar}} {{ fizzbuzz }}
@@ -195,13 +209,18 @@ module.exports = grammar({
             ),
 
         pre_request_script: ($) =>
-            seq("<", WS, choice($.script, $.path), token(repeat1(NL))),
+            seq(
+                "<",
+                WS,
+                choice($.script, $.path),
+                choice(token(repeat1(NL)), eof()),
+            ),
         res_handler_script: ($) =>
             seq(
                 token(prec(PREC.REQ_SEPARATOR, ">")),
                 WS,
                 choice($.script, $.path),
-                token(repeat1(NL)),
+                choice(token(repeat1(NL)), eof()),
             ),
         script: (_) =>
             seq(
@@ -216,7 +235,7 @@ module.exports = grammar({
                 token(prec(PREC.REQ_SEPARATOR, />>!?/)),
                 WS,
                 field("path", $.path),
-                token(repeat1(NL)),
+                choice(token(repeat1(NL)), eof()),
             ),
 
         variable_declaration: ($) =>
@@ -227,7 +246,7 @@ module.exports = grammar({
                 "=",
                 optional(token(prec(1, WS))),
                 field("value", $.value),
-                NL,
+                eol(),
             ),
 
         xml_body: ($) =>
@@ -256,7 +275,7 @@ module.exports = grammar({
         graphql_json_body: ($) =>
             seq(token(prec(PREC.GRAPQL_JSON_PREFIX, /[{\[]\s+/)), $._raw_body),
 
-        _external_body: ($) => seq($.external_body, NL),
+        _external_body: ($) => seq($.external_body, eol()),
         external_body: ($) =>
             seq(
                 token(prec(PREC.BODY_PREFIX, "<")),
@@ -269,15 +288,16 @@ module.exports = grammar({
             prec.right(
                 seq(
                     token(prec(PREC.BODY_PREFIX, "--")),
-                    token(prec(1, LINE_TAIL)),
+                    choice(token(prec(1, LINE_TAIL)), lastLine(1)),
                     repeat(
                         choice(
                             $.comment,
-                            seq($.external_body, choice(WS, NL)),
+                            seq($.external_body, choice(WS, eol())),
                             token(prec(2, /<[^\s@]/)),
                             token(prec(2, "--")),
                             token(prec(2, /[{\[]\s+/)),
                             token(prec(1, LINE_TAIL)),
+                            lastLine(1),
                             token(prec(2, NL)),
                         ),
                     ),
@@ -288,6 +308,7 @@ module.exports = grammar({
             seq(
                 choice(
                     token(prec(1, seq(/.+/, NL))),
+                    lastLine(1),
                     seq(COMMENT_PREFIX, $._not_comment),
                 ),
                 optional($._raw_body),
@@ -296,11 +317,21 @@ module.exports = grammar({
             seq(
                 choice(
                     token(prec(PREC.RAW_BODY, LINE_TAIL)),
+                    // Not PREC.RAW_BODY: a token that wins every conflict is
+                    // also lexed during error recovery, where it turns whole
+                    // lines into errors.
+                    lastLine(PREC.BODY_PREFIX),
                     seq(COMMENT_PREFIX, $._not_comment),
                 ),
                 optional($._raw_body),
             ),
-        _not_comment: (_) => token(seq(/[^@]*/, NL)),
+        _not_comment: (_) =>
+            choice(
+                token(seq(/[^@]*/, NL)),
+                // Unlike the token above, this stops at the line break, so it
+                // cannot win over that token before the end of input.
+                seq(token(/[^@\r\n]+/), eof()),
+            ),
 
         header_entity: (_) => /[\w\-]+/,
         identifier: (_) => /[A-Za-z_.\$\d\u00A1-\uFFFF-]+/,
